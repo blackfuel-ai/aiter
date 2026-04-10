@@ -146,13 +146,21 @@ def deepgemm_fp8_paged_mqa_logits_stage1_ragged_k(
     kv_cache_scale = kv_cache_scale.view(torch.float32)
     kv_cache_fp8 = kv_cache_fp8.view(dtypes.fp8)
 
+    # Clamp ChunkQ so it divides heads exactly. The kernel requires ChunkQ
+    # to be a power-of-2 constexpr (tl.arange) and to divide heads_num
+    # (Q-loads are unmasked). Needed for models like GLM-5.1 which have as
+    # few as 16 heads per rank at TP=4.
+    ChunkQ = 32
+    while ChunkQ > heads or heads % ChunkQ != 0:
+        ChunkQ //= 2
+    assert ChunkQ >= 1, f"Cannot pick valid ChunkQ for heads={heads}"
+
     config = {
-        "ChunkQ": 32,
+        "ChunkQ": ChunkQ,
         "ChunkK": 64,
         "HiddenDim": hidden_dim,
         "SplitKV": 5,
     }
-    assert heads % config["ChunkQ"] == 0
 
     grid = (batch_size * next_n * (heads // config["ChunkQ"] * config["SplitKV"]),)
     _deepgemm_fp8_paged_mqa_logits_stage1_ragged_k[grid](
@@ -194,6 +202,14 @@ def deepgemm_fp8_paged_mqa_logits_stage1(
 ):
     batch_size, next_n, heads, hidden_dim = q_fp8.size()
     _, max_blk_len = kv_indices.size()
+
+    # Clamp ChunkQ so it divides heads exactly. The kernel requires ChunkQ
+    # to be a power-of-2 constexpr (tl.arange) and to divide heads_num
+    # (Q-loads are unmasked). Needed for models like GLM-5.1 which have as
+    # few as 16 heads per rank at TP=4.
+    while ChunkQ > heads or heads % ChunkQ != 0:
+        ChunkQ //= 2
+    assert ChunkQ >= 1, f"Cannot pick valid ChunkQ for heads={heads}"
 
     TileQCount = batch_size * next_n * (heads // ChunkQ)
     SplitKV = (max(1, TotalCuCount // TileQCount) + 4) // 5 * 5 * WavePerEU
